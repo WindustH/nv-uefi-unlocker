@@ -798,19 +798,25 @@ def _driver_io(name, action, devpath):
         f.write(os.path.basename(devpath))
 
 
+# Local adaptation: page-sized mappings; read-only unless a write mode is explicit.
 class Bar0:
-    def __init__(self, devpath, force_diag=False):
+    def __init__(self, devpath, force_diag=False, writable=False):
         with open(os.path.join(devpath, "resource")) as f:
-            start = int(f.readline().split()[0], 16)
-        if start == 0:
+            fields = f.readline().split()
+        self.start, end = (int(v, 16) for v in fields[:2])
+        if not self.start:
             raise RuntimeError("BAR0 not assigned (device powered down?)")
-        self.start = start
-        f = open(os.path.join(devpath, "resource0"), "r+b", 0)
+        self.size = end - self.start + 1
+        self.writable = writable
         self.bound_driver = None
+        self.pages = {}
+        flags = os.O_RDWR if writable else os.O_RDONLY
+        self.fd = os.open(os.path.join(devpath, "resource0"), flags)
         try:
-            self.map = mmap.mmap(f.fileno(), 16 * 1024 * 1024)
+            self.page(0)
         except OSError as e:
-            f.close()
+            os.close(self.fd)
+            self.fd = -1
             if e.errno != 22:
                 raise
             # #246: CONFIG_IO_STRICT_DEVMEM kernels (Arch/Manjaro-style
@@ -837,13 +843,14 @@ class Bar0:
                   "recovery = hard reset)")
             _driver_io(drv, "unbind", devpath)
             self.bound_driver = drv
-            f = open(os.path.join(devpath, "resource0"), "r+b", 0)
+            self.fd = os.open(os.path.join(devpath, "resource0"), flags)
             try:
-                self.map = mmap.mmap(f.fileno(), 16 * 1024 * 1024)
+                self.page(0)
             except OSError as e2:
                 _driver_io(drv, "bind", devpath)
                 self.bound_driver = None
-                f.close()
+                os.close(self.fd)
+                self.fd = -1
                 raise RuntimeError(
                     f"mmap(resource0) EINVAL even unbound ({e2}) - not the "
                     "strict-DEVMEM claim; driver re-bound"
@@ -852,19 +859,42 @@ class Bar0:
             print("  force-diag: mmap OK unbound - strict-DEVMEM refusal confirmed; "
                   "the driver is re-bound automatically at exit")
 
+    def close(self):
+        for page in self.pages.values():
+            page.close()
+        self.pages.clear()
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def page(self, off):
+        if off < 0 or off + 4 > self.size or off % 4:
+            raise RuntimeError(f"invalid BAR0 register offset {off:#x}")
+        base = off // mmap.PAGESIZE * mmap.PAGESIZE
+        if base not in self.pages:
+            prot = mmap.PROT_READ | (mmap.PROT_WRITE if self.writable else 0)
+            self.pages[base] = mmap.mmap(
+                self.fd, min(mmap.PAGESIZE, self.size - base),
+                flags=mmap.MAP_SHARED, prot=prot, offset=base)
+        return self.pages[base], off - base
+
     def rd(self, off):
         # Host-side last-resort net (ssdiag 0.7.4 parity, 2026-11-11 lesson):
         # every table offset lives inside the 16 MiB aperture; anything past
         # it is an arithmetic bug upstream (a shifted-base subtraction that
         # underflowed froze nothing but killed the Windows exe with an access
         # violation on unmapped user VA). Answer all-ones instead of reading.
-        if off >= 0x0100_0000:
+        if off < 0 or off >= 0x0100_0000 or off + 4 > self.size:
             return 0xFFFF_FFFF
-        return int.from_bytes(self.map[off : off + 4], "little")
+        page, pos = self.page(off)
+        return int.from_bytes(page[pos : pos + 4], "little")
 
     def wr(self, off, val):
-        if off < 0x0100_0000:
-            self.map[off : off + 4] = int.to_bytes(val, 4, "little")
+        if not self.writable:
+            raise RuntimeError("read-only diagnostic mapping")
+        if 0 <= off < 0x0100_0000 and off + 4 <= self.size:
+            page, pos = self.page(off)
+            page[pos : pos + 4] = int.to_bytes(val, 4, "little")
 
 
 def family_of(boot0):
@@ -3063,97 +3093,106 @@ def main():
     inventory_block()
 
     rc = 0
+    writable = bool(args.reapply or pokes or fuserows is not None)
     for bdf, devpath in devs:
         print(f"{bdf}:")
         try:
-            bar = Bar0(devpath, force_diag=args.force_diag)
-        except (PermissionError, RuntimeError) as e:
+            bar = Bar0(devpath, force_diag=args.force_diag, writable=writable)
+        except (OSError, RuntimeError) as e:
             print(f"  BAR0 unavailable: {e}")
             rc = 1
             continue
-        st = report(bar, devpath=devpath)
-        read_rebar(devpath)
-        if st is None:
+        try:
+            try:
+                st = report(bar, devpath=devpath)
+            except (OSError, RuntimeError) as e:
+                print(f"  BAR0 read failed: {e}")
+                rc = 1
+                continue
+            read_rebar(devpath)
+            if st is None:
+                if args.prom_bit:
+                    dump_prom_bit(bar)
+                continue
+            fam, regs, plm, unlocked = st
+            if args.reapply:
+                if plm != 0xFFFF_FFFF:
+                    if fam.startswith("blackwell"):
+                        print("  reapply REFUSED: the PLM gate only opens from PL3 firmware and no GB20x payload"
+                              " exists - nothing to re-apply, the EFI chain cannot open it either")
+                    else:
+                        print("  reapply REFUSED: FEAT PLM gate is closed - the EFI chain owns door-opening;"
+                              " re-run the USB unlock instead")
+                    rc = 1
+                else:
+                    bar.wr(regs["ss0"], SS0_UNLOCK)
+                    bar.wr(regs["ss1"], SS1_UNLOCK)
+                    rb0, rb1 = bar.rd(regs["ss0"]), bar.rd(regs["ss1"])
+                    ok = rb0 == SS0_UNLOCK and rb1 == SS1_UNLOCK
+                    print(f"  reapply: SS0={rb0:#010x} SS1={rb1:#010x} -> {'OK' if ok else 'READBACK MISMATCH'}"
+                          " (read-back is the only success criterion)")
+                    rc = 0 if ok else 1
+            if pokes:
+                # 0.8.9-twin: arbitrary in-vivo writes through the same sysfs
+                # BAR0 mmap the diagnostics use - lands regardless of the
+                # NVIDIA driver's state (the #246 bench: RmInitAdapter failed,
+                # gate open). Read-back is the only success criterion.
+                print(f"  poke: ARBITRARY WRITE MODE, {len(pokes)} write(s) in order - a wrong offset"
+                      " can hang the box (recovery = power cycle; unlock state survives reboots,"
+                      " rail-off clears it)")
+                for off, val in pokes:
+                    bar.wr(off, val)
+                    rb = bar.rd(off)
+                    ok = rb == val
+                    print(f"  poke {off:#x} <- {val:#x} -> readback {rb:#010x}"
+                          f" {'OK' if ok else 'MISMATCH (dropped or masked - PLM filter?)'}")
+                    if not ok:
+                        rc = 1
+            if fuserows is not None:
+                base = None
+                if args.fusebase:
+                    base = int(args.fusebase, 16) if args.fusebase.lower().startswith("0x") else int(args.fusebase, 16)
+                if base is None:
+                    base = FUSE_BASE_TURING if fam == "turing" else FUSE_BASE_GA100_LAYOUT
+                complete, passes_match, first, rows = fuse_row_dump(bar, fuserows, base)
+                if not complete:
+                    rc = 1
+                # RIR is default-on (ssdiag 0.8.21 parity). The row dump shares
+                # the controller with it: an aborted dump or disagreeing passes
+                # means no second write class in the same session (constitution
+                # #2, no same-session retry after a STOP/anomaly).
+                if args.no_rir:
+                    rir = None
+                elif not complete:
+                    print("  RIR SKIPPED: row dump did not complete - no second write class after an abort")
+                    rir = None
+                elif not passes_match:
+                    print("  RIR SKIPPED: row-dump passes disagreed - controller/read path unreliable")
+                    rir = None
+                else:
+                    rir = fuse_rir_read(bar, base)
+                    if rir is None:
+                        rc = 1
+                # ssdiag 0.8.21 parity: full structural decode of the capture
+                # (regions/FPF/FF grammar/bitmap/device-id self-check/Kate map
+                # on GA100/FBP masks/IFF ops/RIR slots). Pure output.
+                die_id = (bar.rd(0x0) >> 20) & 0xFFF
+                if fam == "ampere":
+                    fdie = "ga100" if die_id == 0x170 else "ga10x"
+                elif fam == "ada":
+                    fdie = "ada"
+                elif fam == "turing":
+                    fdie = "turing"
+                else:
+                    fdie = "other"
+                devid_s = _read(os.path.join(devpath, "device")) if devpath else ""
+                devid = int(devid_s, 16) if devid_s.startswith("0x") else None
+                fuse_report({first + i: v for i, v in enumerate(rows)},
+                            bar.rd(fuse_iff(base)), fdie, rir, devid)
             if args.prom_bit:
                 dump_prom_bit(bar)
-            continue
-        fam, regs, plm, unlocked = st
-        if args.reapply:
-            if plm != 0xFFFF_FFFF:
-                if fam.startswith("blackwell"):
-                    print("  reapply REFUSED: the PLM gate only opens from PL3 firmware and no GB20x payload"
-                          " exists - nothing to re-apply, the EFI chain cannot open it either")
-                else:
-                    print("  reapply REFUSED: FEAT PLM gate is closed - the EFI chain owns door-opening;"
-                          " re-run the USB unlock instead")
-                rc = 1
-            else:
-                bar.wr(regs["ss0"], SS0_UNLOCK)
-                bar.wr(regs["ss1"], SS1_UNLOCK)
-                rb0, rb1 = bar.rd(regs["ss0"]), bar.rd(regs["ss1"])
-                ok = rb0 == SS0_UNLOCK and rb1 == SS1_UNLOCK
-                print(f"  reapply: SS0={rb0:#010x} SS1={rb1:#010x} -> {'OK' if ok else 'READBACK MISMATCH'}"
-                      " (read-back is the only success criterion)")
-                rc = 0 if ok else 1
-        if pokes:
-            # 0.8.9-twin: arbitrary in-vivo writes through the same sysfs
-            # BAR0 mmap the diagnostics use - lands regardless of the
-            # NVIDIA driver's state (the #246 bench: RmInitAdapter failed,
-            # gate open). Read-back is the only success criterion.
-            print(f"  poke: ARBITRARY WRITE MODE, {len(pokes)} write(s) in order - a wrong offset"
-                  " can hang the box (recovery = power cycle; unlock state survives reboots,"
-                  " rail-off clears it)")
-            for off, val in pokes:
-                bar.wr(off, val)
-                rb = bar.rd(off)
-                ok = rb == val
-                print(f"  poke {off:#x} <- {val:#x} -> readback {rb:#010x}"
-                      f" {'OK' if ok else 'MISMATCH (dropped or masked - PLM filter?)'}")
-                if not ok:
-                    rc = 1
-        if fuserows is not None:
-            base = None
-            if args.fusebase:
-                base = int(args.fusebase, 16) if args.fusebase.lower().startswith("0x") else int(args.fusebase, 16)
-            if base is None:
-                base = FUSE_BASE_TURING if fam == "turing" else FUSE_BASE_GA100_LAYOUT
-            complete, passes_match, first, rows = fuse_row_dump(bar, fuserows, base)
-            if not complete:
-                rc = 1
-            # RIR is default-on (ssdiag 0.8.21 parity). The row dump shares
-            # the controller with it: an aborted dump or disagreeing passes
-            # means no second write class in the same session (constitution
-            # #2, no same-session retry after a STOP/anomaly).
-            if args.no_rir:
-                rir = None
-            elif not complete:
-                print("  RIR SKIPPED: row dump did not complete - no second write class after an abort")
-                rir = None
-            elif not passes_match:
-                print("  RIR SKIPPED: row-dump passes disagreed - controller/read path unreliable")
-                rir = None
-            else:
-                rir = fuse_rir_read(bar, base)
-                if rir is None:
-                    rc = 1
-            # ssdiag 0.8.21 parity: full structural decode of the capture
-            # (regions/FPF/FF grammar/bitmap/device-id self-check/Kate map
-            # on GA100/FBP masks/IFF ops/RIR slots). Pure output.
-            die_id = (bar.rd(0x0) >> 20) & 0xFFF
-            if fam == "ampere":
-                fdie = "ga100" if die_id == 0x170 else "ga10x"
-            elif fam == "ada":
-                fdie = "ada"
-            elif fam == "turing":
-                fdie = "turing"
-            else:
-                fdie = "other"
-            devid_s = _read(os.path.join(devpath, "device")) if devpath else ""
-            devid = int(devid_s, 16) if devid_s.startswith("0x") else None
-            fuse_report({first + i: v for i, v in enumerate(rows)},
-                        bar.rd(fuse_iff(base)), fdie, rir, devid)
-        if args.prom_bit:
-            dump_prom_bit(bar)
+        finally:
+            bar.close()
     for devpath, drv in reversed(_FORCE_DIAG_UNBOUND):
         print(f"  force-diag: re-binding {drv} to {os.path.basename(devpath)}")
         try:

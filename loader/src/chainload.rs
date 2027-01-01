@@ -403,6 +403,13 @@ const MARKER_READ_CAP: usize = 4096;
 /// silent; volume-level failures are logged (they explain a marker that
 /// "should have" engaged but did not).
 pub fn boot_volume_read(path: &CStr16) -> Option<alloc::vec::Vec<u8>> {
+    let local = crate::storage_path::resolve(&alloc::format!("{path}"), cfg!(feature = "local-esp"));
+    let local = uefi::CString16::try_from(local.as_str()).ok()?;
+    boot_volume_read_root(&local)
+}
+
+/// OS-owned files (GRUB environment) stay at their actual ESP paths.
+pub fn boot_volume_read_root(path: &CStr16) -> Option<alloc::vec::Vec<u8>> {
     let mut fs = match boot::get_image_file_system(boot::image_handle()) {
         Ok(fs) => fs,
         Err(e) => {

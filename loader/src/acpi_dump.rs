@@ -21,6 +21,9 @@ use uefi::{cstr16, CStr16};
 
 // The acpi-dump marker const moved to config::flag(FlagArm::AcpiDump) -
 // marker file or tx.ini key, double-set refused (issue #290).
+#[cfg(feature = "local-esp")]
+const OUT_DIR: &CStr16 = cstr16!(r"\EFI\nvunlock\acpi");
+#[cfg(not(feature = "local-esp"))]
 const OUT_DIR: &CStr16 = cstr16!(r"\acpi");
 
 /// Per-table and total caps: AML tables are a few hundred KiB at most;

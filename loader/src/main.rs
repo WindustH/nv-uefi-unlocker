@@ -18,11 +18,13 @@ mod ebswatch;
 mod gop;
 mod keywait;
 mod logging;
+mod menu_once;
 mod pci;
 mod preflight;
 #[cfg(feature = "diag")]
 mod revive;
 mod sample;
+mod storage_path;
 mod identity;
 mod identity_core;
 mod timing;
@@ -46,7 +48,10 @@ mod tx_portal;
 #[cfg(feature = "diag")]
 mod tx_prep;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "local-esp")]
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+local.esp.3");
+#[cfg(not(feature = "local-esp"))]
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+local.menu.3");
 
 // The marker consts that used to live here (armed / ignore-key /
 // input-reset / quiet / flush-lines) moved into config:: content and flag
@@ -140,7 +145,11 @@ fn main() -> Status {
         Ok(()) => info!("WATCHDOG: disabled"),
         Err(e) => info!("WATCHDOG: disable failed: {:?}", e.status()),
     }
-    banner::print(VERSION);
+    // The helper and GRUB already share this one-time flag. Read it from
+    // this same ESP; GRUB consumes it after either unlock or skip.
+    let menu_requested = chainload::boot_volume_read_root(cstr16!(r"\grub\grubenv"))
+        .is_some_and(|env| menu_once::requested(&env));
+    banner::print(VERSION, menu_requested);
 
     // Phase: DIAG identity dumps (#122/#170). Read-only, before anything can
     // hang: names the console's anchor device (GPU-GOP vs VGA/UART) and the
@@ -228,7 +237,10 @@ fn main() -> Status {
     // CSM presence via EFI_LEGACY_BIOS_PROTOCOL. Borrowed UX from
     // universal-gpu-unlock's live menu checks; see preflight.rs.
     preflight::csm_line();
-    let confirmed = if let Some(secs) = config::armed() {
+    let confirmed = if menu_requested {
+        info!("CONFIRM: one-time GRUB request - Enter unlocks, Esc skips, 5s timeout unlocks");
+        keywait::wait_confirm_menu()
+    } else if let Some(secs) = config::armed() {
         info!(
             "CONFIRM: armed mode (i_know_what_i_am_doing, marker or tx.ini) - {secs}s countdown auto-runs, ANY key aborts"
         );

@@ -695,7 +695,8 @@ pub fn list_root_entries() {
 /// content: the UI switches are zero-byte marker files by design, so
 /// anything that treats "size 0" as "absent" silently disables them.
 pub fn probe_file(path: &str) -> bool {
-    let Ok(path_c) = uefi::CString16::try_from(path) else {
+    let local = crate::storage_path::resolve(path, cfg!(feature = "local-esp"));
+    let Ok(path_c) = uefi::CString16::try_from(local.as_str()) else {
         return false;
     };
     use uefi::proto::media::file::{File, FileMode};
@@ -849,7 +850,8 @@ fn read_boot_file_inner(path: &str) -> Inner {
 
 fn read_boot_file_uncached(path: &str) -> Inner {
     // Runtime path: CString16::try_from (cstr16! only takes literals).
-    let path_c = match uefi::CString16::try_from(path) {
+    let local = crate::storage_path::resolve(path, cfg!(feature = "local-esp"));
+    let path_c = match uefi::CString16::try_from(local.as_str()) {
         Ok(p) => p,
         Err(_) => { info!("TX-ASSET-DIAG: {path} not UCS-2 convertible"); return Inner::Failed; }
     };

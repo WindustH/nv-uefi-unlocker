@@ -1,3 +1,5 @@
+> WindustH fork: [local Linux installation, uninstall and one-time unlock menu](LOCAL-BOOT.md).
+
 # nv-uefi-unlocker 之 老黄刀法回退器  · [常见问题 FAQ](docs/faq.md)
 
 ## UPDATE:2026/11/12 UTC+8 不是哥们，怎么给老黄职位也回退了？？！！

@@ -58,6 +58,9 @@ use uefi::{cstr16, guid, CStr16, Event, Identify};
 use uefi_raw::table::boot::MemoryDescriptor;
 
 /// `\ebs-watch.log` on the boot stick (our volume; the ESP stays untouched).
+#[cfg(feature = "local-esp")]
+const WATCH_PATH: &CStr16 = cstr16!(r"\EFI\nvunlock\ebs-watch.log");
+#[cfg(not(feature = "local-esp"))]
 const WATCH_PATH: &CStr16 = cstr16!(r"\ebs-watch.log");
 // The watch/selftest marker consts moved to config::flag(FlagArm::EbsWatch /
 // EbsSelftest) - marker file or tx.ini key, double-set refused (issue #290).

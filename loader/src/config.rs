@@ -29,6 +29,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+#[cfg(feature = "local-esp")]
+const INI: &CStr16 = cstr16!(r"\EFI\nvunlock\tx.ini");
+#[cfg(not(feature = "local-esp"))]
 const INI: &CStr16 = cstr16!(r"\tx.ini");
 
 struct State {
@@ -110,7 +113,8 @@ fn read_ini() -> IniRead {
 /// this module stays ungated like its callers in read-only builds — the
 /// D#297 chain-phase ablation knobs in main/chainload use it too).
 pub(crate) fn probe(path: &str) -> bool {
-    let Ok(path_c) = CString16::try_from(path) else {
+    let local = crate::storage_path::resolve(path, cfg!(feature = "local-esp"));
+    let Ok(path_c) = CString16::try_from(local.as_str()) else {
         return false;
     };
     let Ok(mut fs) = boot::get_image_file_system(boot::image_handle()) else {
