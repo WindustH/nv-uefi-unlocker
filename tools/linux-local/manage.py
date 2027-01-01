@@ -24,6 +24,7 @@ EFI_PATH = r'\EFI\nvunlock\BOOTX64.EFI'
 KEYS = ('GRUB_DEFAULT', 'GRUB_TIMEOUT', 'GRUB_TIMEOUT_STYLE', 'GRUB_DISABLE_BOOTNEXT')
 PARAM = 'GRUB_CMDLINE_LINUX_DEFAULT'
 HERE = Path(__file__).resolve().parent
+HISTORY_KEEP = 3
 
 
 def digest(data):
@@ -159,6 +160,20 @@ def snapshot(paths, label):
     (directory / 'files.json').write_text(json.dumps(records, indent=2) + '\n')
     (directory / 'efibootmgr.txt').write_text(run('efibootmgr'))
     return directory, records
+
+
+def prune_history(state, keep=HISTORY_KEEP):
+    """Keep initial/active backups plus the most recent snapshots."""
+    history = STATE.parent / 'history'
+    if not history.is_dir():
+        return
+    protected = {Path(state[k]).resolve() for k in ('initial_backup', 'last_backup', 'uninstall_backup')
+                 if state.get(k)}
+    entries = sorted((p for p in history.iterdir() if p.is_dir()), key=lambda p: p.name)
+    recent = {p.resolve() for p in entries[-keep:]} if keep > 0 else set()
+    for entry in entries:
+        if entry.resolve() not in protected and entry.resolve() not in recent:
+            shutil.rmtree(entry)
 
 
 def rollback(records):
@@ -307,13 +322,15 @@ def install(profile, dry_run):
     if migrating and old_log.exists() and new_log.exists():
         raise ValueError('Both old/new log files exist; archive the new one before migration')
     log_paths = [old_log, new_log] if migrating else []
-    backup, records = snapshot([*files, *obsolete, *log_paths, GRUB, BOOTCFG, STATE], 'install')
+    changed = [name for name, data in files.items()
+               if not state or state['files'].get(name) != digest(data)]
+    backup, records = snapshot([*changed, *obsolete, *log_paths, GRUB, BOOTCFG, STATE], 'install')
     created = None
     try:
-        # Commit assets and marker files before changing the executable that
-        # reads them, especially when migrating from the old root layout.
+        # Commit changed assets and marker files before changing the executable
+        # that reads them, especially when migrating from the old root layout.
         efi_name = str(EFI_DIR / 'BOOTX64.EFI')
-        for name in sorted(files, key=lambda n: n == efi_name):
+        for name in sorted(changed, key=lambda n: n == efi_name):
             data = files[name]
             if name == efi_name:
                 os.sync()
@@ -349,6 +366,7 @@ def install(profile, dry_run):
             Path(name).unlink()
         state['log_path'] = str(new_log)
         save_state(state)
+        prune_history(state)
         os.sync()
         print('Installed. No reboot requested. Backup:', backup)
     except BaseException:
@@ -380,7 +398,10 @@ def uninstall(dry_run):
         return
     if state['phase'] != 'uninstalling':
         log_paths = [Path(state['log_path'])] if state.get('log_path') else []
-        backup, _ = snapshot([*state['files'], *log_paths, GRUB, BOOTCFG, ENV, STATE], 'uninstall')
+        # Firmware .bin assets stay verified in the profile cache; omit them
+        # from uninstall archives to avoid duplicating ~85 MiB per removal.
+        backup_files = [name for name in state['files'] if not name.endswith('.bin')]
+        backup, _ = snapshot([*backup_files, *log_paths, GRUB, BOOTCFG, ENV, STATE], 'uninstall')
         state.update(phase='uninstalling', uninstall_backup=str(backup))
         save_state(state)  # Journal first: an interrupted removal can be resumed.
     run('efibootmgr', '--bootorder', ','.join(order))
@@ -403,6 +424,7 @@ def uninstall(dry_run):
         directory.rmdir()
     state['phase'] = 'uninstalled'
     save_state(state)
+    prune_history(state)
     os.sync()
     print('Uninstalled; source, cached assets, logs and backups retained. Reboot normally to stop replaying the unlock.')
 

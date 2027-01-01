@@ -193,6 +193,47 @@ class LifecycleTests(unittest.TestCase):
         m.uninstall(False)
         self.assertFalse(m.EFI_DIR.exists())
 
+    def test_update_snapshots_only_changed_files_and_rolls_back_cleanly(self):
+        m.install(self.profile, False)
+        fw_path = str(m.EFI_DIR / 'fwimage_ad102.bin')
+        efi_path = str(m.EFI_DIR / 'BOOTX64.EFI')
+        self.files[efi_path] = b'updated EFI'
+        m.install(self.profile, False)
+        state = json.loads(m.STATE.read_text())
+        records = json.loads((Path(state['last_backup']) / 'files.json').read_text())
+        backed_up = {item['path'] for item in records}
+        self.assertIn(efi_path, backed_up)
+        self.assertNotIn(fw_path, backed_up)
+        # Failed update rolls back changed EFI without touching unchanged firmware.
+        self.files[efi_path] = b'broken EFI'
+        self.fail_generation = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.install(self.profile, False)
+        self.assertEqual(Path(efi_path).read_bytes(), b'updated EFI')
+        self.assertEqual(Path(fw_path).read_bytes(), b'fake firmware')
+
+    def test_uninstall_backup_omits_firmware_bins_and_keeps_log_and_efi(self):
+        m.install(self.profile, False)
+        (m.EFI_DIR / 'loader.log').write_text('last boot log')
+        m.uninstall(False)
+        state = json.loads(m.STATE.read_text())
+        records = json.loads((Path(state['uninstall_backup']) / 'files.json').read_text())
+        backed_up = {item['path'] for item in records}
+        self.assertNotIn(str(m.EFI_DIR / 'fwimage_ad102.bin'), backed_up)
+        self.assertIn(str(m.EFI_DIR / 'BOOTX64.EFI'), backed_up)
+        self.assertIn(str(m.EFI_DIR / 'loader.log'), backed_up)
+
+    def test_history_prunes_old_snapshots_while_preserving_initial_and_recent(self):
+        m.install(self.profile, False)
+        initial = Path(json.loads(m.STATE.read_text())['initial_backup'])
+        for i in range(5):
+            self.files[str(m.EFI_DIR / 'BOOTX64.EFI')] = f'efi-{i}'.encode()
+            m.install(self.profile, False)
+        history = sorted(p for p in (m.STATE.parent / 'history').iterdir() if p.is_dir())
+        self.assertTrue(initial.is_dir())
+        self.assertEqual(len(history), m.HISTORY_KEEP + 1)
+        self.assertIn(initial, history)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -132,7 +132,10 @@ managed file was independently changed, inspect it before retrying; the tool
 refuses to overwrite or delete the modified file automatically.
 
 The original GRUB firmware entry remains available through the firmware boot
-menu. Backups contain a file map and `efibootmgr` output. Retain the ownership
+menu. Backups contain a file map and `efibootmgr` output; updates snapshot only
+changed/removed files (plus GRUB/state), uninstall backups omit cached `.bin`
+firmware assets while archiving `loader.log`, and history rotation retains the
+initial baseline plus the three most recent snapshots. Retain the ownership
 record until uninstall is complete; do not remove `/var/lib/nv-uefi-unlocker`
 while the installation is active.
 
